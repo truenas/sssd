@@ -1,3 +1,25 @@
+sssd (2.9.10-1) unstable; urgency=medium
+
+  * Update to SSSD version 2.9.10
+  * d/patches: link krb5_common_test against libkrb5. The 2.9.10 tests
+    call krb5 directly but upstream did not add $(KRB5_LIBS), so the test
+    fails to link on Debian ("DSO missing from command line").
+  * d/control: drop libgdm-dev from Build-Depends. TrueNAS has no GDM; this
+    compiles out the GDM PAM extensions, including the new 2.9.10 JSON
+    authentication-selection protocol.
+  * d/control: Build-Depend on truenas-samba. SSSD must build against its
+    ldb/talloc/tevent/tdb and samba libraries, never Debian's; this was
+    only implied by the build environment installing it first.
+  * d/control: derive the versioned sssd Provides from the upstream version
+    so it cannot go stale again.
+  * d/control: add the missing comma between ${misc:Depends} and
+    ${shlibs:Depends}; it only worked while misc:Depends was empty.
+  * d/rules: actually pass CK_TIMEOUT_MULTIPLIER=10 to the test suite. It
+    was exported on a recipe line of its own, which runs in its own shell.
+
+ -- Andrew Walker <awalker@ixsystems.com>  Thu, 17 Dec 2026 16:25:21 +0000
+
+
 sssd (2.9.9-1) unstable; urgency=medium
 
   * Update to SSSD version 2.9.9

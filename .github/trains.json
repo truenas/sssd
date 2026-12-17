@@ -1,0 +1,23 @@
+{
+  "docs": [
+    "Branch -> TrueNAS train mapping.  CI builds against the truenas/linux,",
+    "truenas/zfs and truenas/samba <train>-nightly releases of the branch's",
+    "train (for a PR, the base branch's), or of default_train if the branch",
+    "is not listed.",
+    "",
+    "Each branch reads its own copy of this file.  The truenas_sssd entry",
+    "of the TrueNAS build manifest says which sssd branch each train ships;",
+    "keep this file in step with it.",
+    "",
+    "workflows/scripts/resolve-train.py validates this file on every",
+    "lookup: required fields, allowed characters, no duplicate branch or",
+    "train, default_train listed."
+  ],
+  "default_train": "master",
+  "trains": [
+    {
+      "train": "master",
+      "branch": "truenas/2.9-ltm"
+    }
+  ]
+}

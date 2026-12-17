@@ -55,9 +55,7 @@ override_dh_auto_configure:
 
 override_dh_auto_test:
 ifeq ($(filter nocheck,$(DEB_BUILD_OPTIONS)),)
-	export CK_TIMEOUT_MULTIPLIER=10
-	dh_auto_test -- VERBOSE=yes
-	unset CK_TIMEOUT_MULTIPLIER
+	CK_TIMEOUT_MULTIPLIER=10 dh_auto_test -- VERBOSE=yes
 endif
 
 override_dh_auto_install:

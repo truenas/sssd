@@ -1,24 +1,31 @@
 name: Build TrueNAS SSSD (Debian Trixie)
 
-# Builds the truenas-sssd .deb inside a Debian Trixie VM, on top of the TrueNAS
-# dependency stack, in the requested order:
+# Builds the truenas-sssd debs in a debian:trixie container (the Debian
+# release TrueNAS is based on) on top of the TrueNAS stack, taken from the
+# rolling <train>-nightly GitHub releases that the other TrueNAS repos
+# publish and consume:
 #
-#   1. truenas/zfs   -- a genuine build-dep of samba (samba build-depends on
-#                       libzfs7-devel / libnvpair3 / libuutil3).
-#   2. truenas/samba -- installed before the sssd build because sssd MUST link
-#                       the ldb/talloc/tevent/tdb that truenas-samba ships, not
-#                       stock Debian's. truenas-samba Provides + Conflicts them.
-#                       (samba itself build-depends on zfs -> step 1.)
-#   3. truenas-sssd  -- this repo. Build-deps resolve the same way as the TrueNAS
-#                       build (no pinning): truenas-samba's Conflicts force sssd's
-#                       libldb-dev/libtalloc-dev/libtevent-dev/libtdb-dev to come
-#                       from truenas-samba's Provides. Built + installed last; a
-#                       read-only assertion fails the run if a Debian lib slips in.
+#   * truenas/linux -- linux-truenas-production-libc-dev, the TrueNAS kernel
+#                      UAPI headers.  It Provides/Conflicts the stock
+#                      linux-libc-dev, so it replaces the trixie headers.
+#   * truenas/zfs   -- the OpenZFS userland truenas-samba links against
+#                      (openzfs-libzfs7, -libnvpair3, -libuutil3).
+#   * truenas/samba -- truenas-samba.  SSSD MUST link the ldb/talloc/tevent/
+#                      tdb that truenas-samba ships, never stock Debian's.
+#                      debian/control Build-Depends on truenas-samba, and
+#                      it Provides + Conflicts the Debian libraries, so the
+#                      build-deps resolve to it without any apt pinning.
+#                      Read-only checks fail the run if a Debian samba-stack
+#                      library slips in anyway, or if the installed sssd
+#                      loads any of them from outside truenas-samba.
 #
-# The pylibzfs "QEMU VM Tests" workflow is the reference for the VM runner +
-# OpenZFS install pattern. We build on Debian Trixie (the SCALE target distro)
-# rather than the ubuntu-24.04 host runner so the packages link against the
-# correct library versions.
+# The train comes from .github/trains.json via train-for-ref.sh: pull
+# requests use their base branch, pushes the pushed branch, unlisted
+# branches the default train.  tn-fetch-debs.sh verifies every download
+# against the release's SHA256SUMS.
+#
+# The build is dpkg-buildpackage -b as root, like the TrueNAS build's
+# debuild, so the upstream test suite (make check) runs as part of it.
 
 on:
   push:
@@ -30,65 +37,193 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
-# Bump IMAGE_VERSION to bust the cloud-image AND dependency-deb caches together
-# (e.g. after the VM kernel changes). The *_BRANCH vars pin the upstream TrueNAS
-# dependency sources that SSSD is built against.
-env:
-  IMAGE_VERSION: v1
-  ZFS_REPO: https://github.com/truenas/zfs.git
-  ZFS_BRANCH: truenas/zfs-2.4-release
-  SAMBA_REPO: https://github.com/truenas/samba.git
-  SAMBA_BRANCH: SCALE-v4-23-stable
-
 jobs:
   build:
-    name: Debian Trixie deb build (zfs -> samba -> sssd)
+    name: Debian Trixie deb build (TrueNAS kernel + OpenZFS + Samba nightlies)
     runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+    env:
+      # krb5-config (a build-dep) asks a debconf question; take the defaults.
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        shell: bash
+
     steps:
-    - uses: actions/checkout@v4
+      # Install deps (including git) before checkout: the base debian:trixie
+      # image has no git, which actions/checkout prefers and fetch.sh needs.
+      - name: Install dependencies
+        run: |
+          apt-get update > /dev/null
+          # ca-certificates/curl/jq: fetch and verify the release assets.
+          # python3: resolve-train.py.  git: checkout and fetch.sh.  The rest
+          # is the deb toolchain; the package's own Build-Depends come from
+          # mk-build-deps below.
+          apt-get install -y \
+            ca-certificates curl jq git python3 \
+            build-essential devscripts equivs fakeroot > /dev/null
 
-    - name: Setup QEMU
-      timeout-minutes: 10
-      run: bash .github/workflows/scripts/qemu-1-setup.sh
+      - name: Checkout
+        uses: actions/checkout@v4
 
-    - name: Resolve dependency commit hashes (cache keys)
-      id: deps
-      run: |
-        echo "zfs=$(git ls-remote "$ZFS_REPO" "refs/heads/$ZFS_BRANCH" | cut -f1)"     >> "$GITHUB_OUTPUT"
-        echo "samba=$(git ls-remote "$SAMBA_REPO" "refs/heads/$SAMBA_BRANCH" | cut -f1)" >> "$GITHUB_OUTPUT"
+      - name: Map branch to TrueNAS train
+        run: |
+          # PRs build against their base branch's train; pushes use the
+          # pushed branch.  train-for-ref.sh is the single source of truth.
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            ref="$GITHUB_BASE_REF"
+          else
+            ref="$GITHUB_REF_NAME"
+          fi
+          train="$(.github/workflows/scripts/train-for-ref.sh "$ref")"
+          echo "TRAIN=$train" >> "$GITHUB_ENV"
+          echo "Building against the $train train"
 
-    - name: Cache Debian Trixie cloud image
-      uses: actions/cache@v4
-      with:
-        path: /tmp/qemu-work/debian-trixie.qcow2
-        key: debian-trixie-cloudimage-${{ env.IMAGE_VERSION }}
+      - name: Fetch and install TrueNAS kernel UAPI headers
+        run: |
+          # Only the linux-*libc-dev package is needed to compile SSSD, not
+          # the bootable image.
+          manifest="$(.github/workflows/scripts/tn-fetch-debs.sh \
+            truenas/linux "$TRAIN" /tmp/tn-kernel 'linux-*libc-dev_*')"
+          apt-get install -y /tmp/tn-kernel/linux-*libc-dev_*.deb
+          echo "KERNEL_RELEASE=$(jq -r '.release' "$manifest")" >> "$GITHUB_ENV"
 
-    - name: Cache OpenZFS debs
-      id: cache-zfs
-      uses: actions/cache@v4
-      with:
-        path: /tmp/zfs-debs
-        key: zfs-debs-trixie-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.zfs }}
+      - name: Fetch and install TrueNAS OpenZFS userland
+        run: |
+          # The closed set truenas-samba depends on: openzfs-libzfs7 and
+          # openzfs-libnvpair3, plus libzfs7's openzfs-libuutil3.  The '_'
+          # after each package name keeps debug-symbol debs from matching.
+          manifest="$(.github/workflows/scripts/tn-fetch-debs.sh \
+            truenas/zfs "$TRAIN" /tmp/zfs-debs \
+            'openzfs-libzfs7_*' 'openzfs-libnvpair3_*' 'openzfs-libuutil3_*')"
+          apt-get install -y /tmp/zfs-debs/openzfs-*.deb
+          echo "ZFS_VERSION=$(jq -r '.zfs_version' "$manifest")" >> "$GITHUB_ENV"
 
-    - name: Cache TrueNAS Samba debs
-      id: cache-samba
-      uses: actions/cache@v4
-      with:
-        path: /tmp/samba-debs
-        key: samba-debs-trixie-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.samba }}
+      - name: Fetch and install truenas-samba
+        run: |
+          manifest="$(.github/workflows/scripts/tn-fetch-debs.sh \
+            truenas/samba "$TRAIN" /tmp/samba-debs 'truenas-samba_*')"
+          apt-get install -y /tmp/samba-debs/truenas-samba_*.deb
+          echo "SAMBA_VERSION=$(jq -r '.samba_version' "$manifest")" >> "$GITHUB_ENV"
 
-    - name: Start Debian Trixie VM
-      timeout-minutes: 15
-      run: bash .github/workflows/scripts/qemu-2-start.sh
+      - name: Fetch SSSD sources
+        # The upstream version is pinned in fetch.sh; the TrueNAS build runs
+        # it the same way.
+        run: ./fetch.sh
 
-    - name: Build zfs -> samba -> sssd in VM
-      timeout-minutes: 120
-      run: bash .github/workflows/scripts/qemu-3-build.sh
+      - name: Install SSSD build dependencies
+        run: |
+          # Run from /tmp so mk-build-deps' leftovers stay out of the tree.
+          (cd /tmp && mk-build-deps --install --remove \
+            --tool 'apt-get -o Debug::pkgProblemResolver=yes --no-install-recommends -y' \
+            "$GITHUB_WORKSPACE/debian/control")
+          dpkg-checkbuilddeps
 
-    - name: Upload built SSSD packages
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: truenas-sssd-debs
-        path: /tmp/out/*.deb
-        if-no-files-found: warn
+      - name: Assert the build sees the TrueNAS stack
+        run: |
+          # Read-only checks; they do not change what is installed.
+          # Resolving the build-deps must not have swapped truenas-samba out.
+          if ! dpkg-query -W -f='${Status}' truenas-samba \
+               | grep -q '^install ok installed$'; then
+            echo "FATAL: truenas-samba is no longer installed."
+            exit 1
+          fi
+          # A stock Debian samba-stack library would mean sssd links Debian's
+          # ldb/talloc/tevent/tdb rather than truenas-samba's.
+          intruders=$(dpkg-query -W -f='${Package} ${db:Status-Status}\n' \
+                        libldb2 libtalloc2 libtevent0 libtevent0t64 libtdb1 2>/dev/null \
+                      | awk '$2 == "installed" { print $1 }' || true)
+          if [ -n "$intruders" ]; then
+            echo "FATAL: stock Debian samba-stack lib(s) installed: $intruders"
+            echo "sssd would be built against Debian, not truenas-samba."
+            exit 1
+          fi
+          echo "OK: ldb/talloc/tevent/tdb resolve to truenas-samba ($SAMBA_VERSION)."
+          # Resolving the build-deps could have swapped the TrueNAS UAPI
+          # headers back out for the stock linux-libc-dev (they Conflict).
+          if ! dpkg-query -W -f='${Status}' linux-truenas-production-libc-dev \
+               | grep -q '^install ok installed$'; then
+            echo "FATAL: linux-truenas-production-libc-dev is not installed;"
+            echo "sssd would compile against the stock linux-libc-dev instead."
+            exit 1
+          fi
+          echo "OK: TrueNAS kernel UAPI headers ($KERNEL_RELEASE) are installed."
+
+      - name: Build deb packages
+        # Includes the upstream test suite; a hung test fails here, not at
+        # GitHub's 6 h job limit.
+        timeout-minutes: 120
+        run: DEB_BUILD_OPTIONS="parallel=$(nproc)" dpkg-buildpackage -us -uc -b
+
+      - name: Install the built packages
+        # They must install cleanly on top of truenas-samba and OpenZFS.
+        run: apt-get install -y ../truenas-sssd_*.deb ../truenas-sssd-dev_*.deb
+
+      - name: Verify sssd loads truenas-samba's libraries
+        run: |
+          # The end result that matters: every samba-stack library (public
+          # or samba-private) that any binary or module in truenas-sssd
+          # resolves to at run time is a file owned by truenas-samba, and
+          # ldb/talloc/tevent/tdb are among them.
+          mapfile -t elfs < <(dpkg -L truenas-sssd | while IFS= read -r f; do
+              [ -f "$f" ] && [ ! -L "$f" ] && readelf -h "$f" > /dev/null 2>&1 && echo "$f"
+            done)
+          echo "Checking the ${#elfs[@]} ELF files in truenas-sssd"
+          stack='^lib(ldb|talloc|tevent|tdb|ndr|samba|smb|wbclient)'
+          fail=0
+          seen=" "
+          while read -r soname path; do
+            [[ $soname =~ $stack || $path == */samba/* ]] || continue
+            if [ "$path" = not ]; then
+              echo "FATAL: $soname: not found"
+              fail=1
+              continue
+            fi
+            real=$(readlink -f "$path")
+            owner=$(dpkg -S "$real" 2> /dev/null | cut -d: -f1 || true)
+            echo "$soname -> $real (${owner:-no owning package})"
+            if [ "$owner" != truenas-samba ]; then
+              echo "FATAL: $soname is not truenas-samba's"
+              fail=1
+            fi
+            seen="$seen${soname%%.so*} "
+          done < <({ ldd "${elfs[@]}" 2> /dev/null || true; } \
+                     | awk '$2 == "=>" { print $1, $3 }' | sort -u)
+          for lib in libldb libtalloc libtevent libtdb; do
+            case "$seen" in
+              *" $lib "*) ;;
+              *) echo "FATAL: nothing in truenas-sssd loads $lib"; fail=1 ;;
+            esac
+          done
+          exit "$fail"
+
+      - name: Assemble artifacts
+        run: |
+          mkdir artifacts
+          cp ../truenas-sssd*.deb artifacts/
+          jq -n \
+            --arg train "$TRAIN" \
+            --arg sssd_version "$(dpkg-parsechangelog -S Version)" \
+            --arg kernel_release "$KERNEL_RELEASE" \
+            --arg zfs_version "$ZFS_VERSION" \
+            --arg samba_version "$SAMBA_VERSION" \
+            '{train: $train, sssd_version: $sssd_version,
+              kernel_release: $kernel_release, zfs_version: $zfs_version,
+              samba_version: $samba_version}' \
+            > artifacts/buildinfo.json
+          cat artifacts/buildinfo.json
+          ls -l artifacts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: truenas-sssd-debs
+          path: artifacts
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs
+          path: |
+            build/*.log
+          if-no-files-found: ignore

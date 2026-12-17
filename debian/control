@@ -27,7 +27,6 @@ Build-Depends: dpkg-dev (>= 1.21.0),
  libdbus-1-dev,
  libdhash-dev,
  libfido2-dev,
- libgdm-dev [!s390x !kfreebsd-any !hurd-any],
  libglib2.0-dev,
  libini-config-dev,
  libjansson-dev,
@@ -68,6 +67,7 @@ Build-Depends: dpkg-dev (>= 1.21.0),
  softhsm2 <!nocheck>,
  systemd-dev,
  systemtap-sdt-dev,
+ truenas-samba,
  uuid-dev,
  xml-core,
  xsltproc
@@ -84,7 +84,7 @@ Depends:
  python3-systemd,
  libpam-pwquality (>= 1.2.2-1),
  libpam-runtime (>= 1.0.1-6),
- ${misc:Depends}
+ ${misc:Depends},
  ${shlibs:Depends}
 Conflicts:
  libipa-hbac0t64,
@@ -137,7 +137,7 @@ Replaces:
  sssd-proxy,
  sssd-tools,
 Provides:
- sssd (= 2.9.9),
+ sssd (= ${source:Upstream-Version}),
  sssd-common,
  sssd-ad,
  sssd-ad-common,

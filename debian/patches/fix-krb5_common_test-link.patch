@@ -1,0 +1,24 @@
+Description: Link krb5_common_test against libkrb5
+ SSSD 2.9.10 added direct MIT krb5 calls (krb5_init_context, krb5_kt_resolve,
+ krb5_parse_name, ...) to src/tests/cmocka/test_krb5_common.c and the new
+ src/tests/cmocka/common_mock_krb5.c, but did not add $(KRB5_LIBS) to
+ krb5_common_test_LDADD.  libkrb5 then reaches the link only indirectly,
+ through libsss_krb5_common.so.  Debian's libtool does not copy the
+ dependency_libs of installed .la files onto the link line
+ (link_all_deplibs=no), so "make check" fails with:
+   undefined reference to symbol 'krb5_kt_resolve@@krb5_3_MIT'
+   libkrb5.so.3: error adding symbols: DSO missing from command line
+ Upstream CI builds only on CentOS Stream 9, whose libtool pulls them in.
+Forwarded: no
+Last-Update: 2026-12-17
+---
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -3944,6 +3944,7 @@
+     $(CMOCKA_LIBS) \
+     $(POPT_LIBS) \
+     $(TALLOC_LIBS) \
++    $(KRB5_LIBS) \
+     libsss_krb5_common.la \
+     $(SSSD_INTERNAL_LTLIBS) \
+     libsss_test_common.la \
